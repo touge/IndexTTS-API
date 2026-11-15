@@ -90,8 +90,10 @@ def main():
             log_level="info",
             reload=reload
         )
-    except SystemExit:
-        pass
+    except SystemExit as e:
+        if e.code not in (0, None):
+            logger.error(f"Uvicorn server exited with error code {e.code}")
+            sys.exit(e.code)
         
     print("\nService successfully stopped. Goodbye!")
 
