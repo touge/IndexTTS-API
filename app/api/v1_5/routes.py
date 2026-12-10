@@ -1,6 +1,7 @@
 import logging
-from fastapi import APIRouter, HTTPException, Depends
+from fastapi import APIRouter, HTTPException, Depends, Request
 from app.api.schemas import TTSRequestV1_5, TaskSubmitResponse, TaskStatusResponse, TaskSubmitData
+from app.api.request_logging import log_tts_request_params
 from app.core.queue_manager import QueueManager, TaskType, TTSEngine
 from app.core.security import verify_token
 from app.core.audio_utils import resolve_audio_prompt
@@ -17,6 +18,7 @@ def get_queue_manager():
 @router.post("/generate", response_model=TaskSubmitResponse)
 async def generate_v1_5(
     request: TTSRequestV1_5,
+    raw_request: Request,
     qm: QueueManager = Depends(get_queue_manager),
     token: str = Depends(verify_token)  # 添加 Token 认证
 ):
@@ -82,9 +84,6 @@ async def generate_v1_5(
         # 将 Pydantic 模型转换为字典参数
         params = request.model_dump(exclude_none=True)
         
-        # 打印用户请求参数（用于调试）
-        logger.info(f"V1.5 Request payload: {params}")
-        
         # 转换参数适配底层引擎
         if 'speaker' in params:
             params['spk_audio_prompt'] = params.pop('speaker')
@@ -92,6 +91,9 @@ async def generate_v1_5(
         # 解析音频路径（支持短名称）
         if 'spk_audio_prompt' in params:
             params['spk_audio_prompt'] = resolve_audio_prompt(params['spk_audio_prompt'])
+
+        # 临时调试：输出除 text 外的请求参数（不需要时可直接注释掉下行）
+        await log_tts_request_params(logger, "V1.5", raw_request, params)
             
         # 检查音频文件是否存在
         required_files = [params.get('spk_audio_prompt')]

@@ -1,6 +1,7 @@
 import logging
-from fastapi import APIRouter, HTTPException, Depends
+from fastapi import APIRouter, HTTPException, Depends, Request
 from app.api.schemas import TTSRequestV2_0, TaskSubmitResponse, TaskStatusResponse, TaskSubmitData
+from app.api.request_logging import log_tts_request_params
 from app.core.queue_manager import QueueManager, TaskType, TTSEngine
 from app.core.security import verify_token
 from app.core.audio_utils import resolve_audio_prompt
@@ -13,6 +14,7 @@ def get_queue_manager():
 @router.post("/generate", response_model=TaskSubmitResponse)
 async def generate_v2_0(
     request: TTSRequestV2_0,
+    raw_request: Request,
     qm: QueueManager = Depends(get_queue_manager),
     token: str = Depends(verify_token)  # 添加 Token 认证
 ):
@@ -117,9 +119,9 @@ async def generate_v2_0(
             params['spk_audio_prompt'] = resolve_audio_prompt(params['spk_audio_prompt'])
         if 'emo_audio_prompt' in params:
             params['emo_audio_prompt'] = resolve_audio_prompt(params['emo_audio_prompt'])
-            
-        # 打印用户请求参数（用于调试）
-        logger.info(f"V2.0 Request payload: {params}")
+
+        # 临时调试：输出除 text 外的请求参数（不需要时可直接注释掉下行）
+        await log_tts_request_params(logger, "V2.0", raw_request, params)
         
         # 检查音频文件是否存在
         from pathlib import Path
@@ -173,6 +175,7 @@ async def generate_v2_0(
 @router.post("/emo_mode/generate", response_model=TaskSubmitResponse)
 async def generate_v2_0_with_emo_mode(
     request: TTSRequestV2_0,
+    raw_request: Request,
     qm: QueueManager = Depends(get_queue_manager),
     token: str = Depends(verify_token)  # 添加 Token 认证
 ):
@@ -285,9 +288,9 @@ async def generate_v2_0_with_emo_mode(
             params['spk_audio_prompt'] = resolve_audio_prompt(params['spk_audio_prompt'])
         if 'emo_audio_prompt' in params:
             params['emo_audio_prompt'] = resolve_audio_prompt(params['emo_audio_prompt'])
-            
-        # 打印用户请求参数（用于调试）
-        logger.info(f"V2.0 emo_mode Request payload: {params}")
+
+        # 临时调试：输出除 text 外的请求参数（不需要时可直接注释掉下行）
+        await log_tts_request_params(logger, "V2.0 emo_mode", raw_request, params)
         
         # 检查音频文件是否存在（在处理 emotion_mode 之前）
         from pathlib import Path
@@ -350,14 +353,11 @@ async def generate_v2_0_with_emo_mode(
             logger.info(f"Emotion mode: EMOTION_VECTOR (vector={params['emo_vector']})")
             
         elif emotion_mode == 'text_driven':
-            # 文本驱动：启用文本情感提取
+            # 文本驱动：启用文本情感提取（未指定 emo_text 时留空，交由 worker 按分段文本各自分析）
             params['use_emo_text'] = True
             params['emo_audio_prompt'] = None
             params['emo_vector'] = None
-            # 如果没有提供 emo_text，使用主文本
-            if not params.get('emo_text'):
-                params['emo_text'] = params['text']
-            logger.info(f"Emotion mode: TEXT_DRIVEN (emo_text={params.get('emo_text', 'using main text')})")
+            logger.info(f"Emotion mode: TEXT_DRIVEN (emo_text={params.get('emo_text', 'per-chunk main text')})")
         
         # 移除 emotion_mode 参数（底层模型不需要）
         params.pop('emotion_mode', None)

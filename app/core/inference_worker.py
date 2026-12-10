@@ -17,48 +17,14 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from app.core.long_text_audio import StreamingWavStitcher, chunk_text_with_boundaries
+
 logger = logging.getLogger(__name__)
 
 
-def _chunk_text(text: str, max_chars: int = 300) -> list[str]:
-    """长文本按段落和标点切分，避免单次推理显存溢出。"""
-    import re
-
-    paragraphs = [p.strip() for p in text.split("\n") if p.strip()]
-    chunks = []
-    for p in paragraphs:
-        if len(p) <= max_chars:
-            chunks.append(p)
-            continue
-
-        sentences = re.split(r"(?<=[。！？；!?])", p)
-        current_chunk = ""
-        for sentence in sentences:
-            if not sentence.strip():
-                continue
-            if len(current_chunk) + len(sentence) <= max_chars:
-                current_chunk += sentence
-            else:
-                if current_chunk:
-                    chunks.append(current_chunk)
-                if len(sentence) > max_chars:
-                    sub_sentences = re.split(r"(?<=[，、,])", sentence)
-                    sub_chunk = ""
-                    for sub_s in sub_sentences:
-                        if not sub_s.strip():
-                            continue
-                        if len(sub_chunk) + len(sub_s) <= max_chars:
-                            sub_chunk += sub_s
-                        else:
-                            if sub_chunk:
-                                chunks.append(sub_chunk)
-                            sub_chunk = sub_s
-                    current_chunk = sub_chunk
-                else:
-                    current_chunk = sentence
-        if current_chunk:
-            chunks.append(current_chunk)
-    return [c for c in chunks if c.strip()]
+def _chunk_text(text: str, max_chars: int = 280) -> list[str]:
+    """长文本按段落和标点切分，兼容旧调用方，内部委托给带边界切片器。"""
+    return [chunk for chunk, _ in chunk_text_with_boundaries(text, max_chars=max_chars)]
 
 
 def worker_main(cmd_queue: mp.Queue, event_queue: mp.Queue, project_root: str) -> None:
@@ -79,8 +45,6 @@ def worker_main(cmd_queue: mp.Queue, event_queue: mp.Queue, project_root: str) -
 
     import gc
     import importlib
-    import numpy as np
-    import soundfile as sf
     import torch
     from app.utils.yaml_config_loader import YamlConfigLoader
 
@@ -150,12 +114,27 @@ def worker_main(cmd_queue: mp.Queue, event_queue: mp.Queue, project_root: str) -
         module = importlib.import_module(module_name)
         cls = getattr(module, class_name)
 
-        if version in ("V1.5", "V2.0"):
+        runtime_settings = tts_cfg.get("model", {}).get("runtime_settings", {})
+        use_cuda_kernel = bool(runtime_settings.get("use_cuda_kernel", False))
+        use_deepspeed = bool(runtime_settings.get("use_deepspeed", False))
+
+        if version == "V1.5":
             instance = cls(
                 cfg_path=full_config_path,
                 model_dir=full_model_dir,
                 use_fp16=True,
                 device="cuda",
+                use_cuda_kernel=use_cuda_kernel,
+            )
+        elif version == "V2.0":
+            instance = cls(
+                cfg_path=full_config_path,
+                model_dir=full_model_dir,
+                models_root=models_root,
+                use_fp16=True,
+                device="cuda",
+                use_cuda_kernel=use_cuda_kernel,
+                use_deepspeed=use_deepspeed,
             )
         else:
             instance = cls()
@@ -191,100 +170,124 @@ def worker_main(cmd_queue: mp.Queue, event_queue: mp.Queue, project_root: str) -
             output_path = os.path.join("outputs", f"{task_id}.wav")
 
         original_text = params["text"]
-        text_chunks = _chunk_text(original_text)
-        total_chunks = max(len(text_chunks), 1)
+        seg_tokens = int(params.get("max_text_tokens_per_segment", 120) or 120)
+        max_chars = max(180, min(320, int(seg_tokens * 2.5)))
+        chunk_items = chunk_text_with_boundaries(original_text, max_chars=max_chars)
+        total_chunks = max(len(chunk_items), 1)
         need_sub = bool(params.get("generate_subtitle", False))
         max_chunk_pct = 75 if need_sub else 92
+        volume = float(params.get("volume", 1.0))
+        interval_ms = int(params.get("interval_silence", 200))
+
+        # V2.0 若指定了固定 emo_text（非整篇原文回退），仅分析一次并复用 emo_vector，避免每段重复跑 LLM
+        cached_emo_vector = None
+        if (
+            version == "V2.0"
+            and params.get("use_emo_text", False)
+            and params.get("emo_vector") is None
+            and params.get("emo_text")
+            and params.get("emo_text") != original_text
+            and hasattr(model, "qwen_emo")
+        ):
+            emo_dict = model.qwen_emo.inference(params["emo_text"])
+            cached_emo_vector = list(emo_dict.values())
+            wlog.info(f"Precomputed V2.0 emo_vector from explicit emo_text: {emo_dict}")
 
         temp_files = []
         try:
-            for idx, chunk in enumerate(text_chunks):
-                event_queue.put({
-                    "type": "progress",
-                    "task_id": task_id,
-                    "current_chunk": idx + 1,
-                    "total_chunks": len(text_chunks),
-                    "progress": min(max_chunk_pct, 5 + int((max_chunk_pct - 5) * (idx / total_chunks))),
-                    "message": f"正在合成文本分段 ({idx + 1}/{len(text_chunks)})",
-                    "loaded_version": version,
-                })
+            with StreamingWavStitcher(
+                output_path=output_path,
+                volume=volume,
+                base_interval_ms=interval_ms,
+                trim_silence=True,
+                fade_ms=8.0,
+            ) as stitcher:
+                for idx, (chunk, boundary_after) in enumerate(chunk_items):
+                    event_queue.put({
+                        "type": "progress",
+                        "task_id": task_id,
+                        "current_chunk": idx + 1,
+                        "total_chunks": len(chunk_items),
+                        "progress": min(max_chunk_pct, 5 + int((max_chunk_pct - 5) * (idx / total_chunks))),
+                        "message": f"正在合成文本分段 ({idx + 1}/{len(chunk_items)})",
+                        "loaded_version": version,
+                    })
 
-                chunk_output = output_path.replace(".wav", f"_chunk_{idx}.wav")
-                temp_files.append(chunk_output)
+                    chunk_output = output_path.replace(".wav", f"_chunk_{idx}.wav")
+                    temp_files.append(chunk_output)
 
-                if version == "V1.5":
-                    infer_params = params.copy()
-                    infer_params["text"] = chunk
-                    if "spk_audio_prompt" in infer_params:
-                        infer_params["audio_prompt"] = infer_params.pop("spk_audio_prompt")
-                    valid_keys = ["text", "audio_prompt", "output_path", "verbose", "max_text_tokens_per_segment"]
-                    call_kwargs = {k: v for k, v in infer_params.items() if k in valid_keys}
-                    extra_keys = [
-                        "top_k", "top_p", "temperature", "do_sample",
-                        "length_penalty", "repetition_penalty", "num_beams", "max_mel_tokens",
-                    ]
-                    for k in extra_keys:
-                        if k in infer_params:
-                            call_kwargs[k] = infer_params[k]
-                    call_kwargs["output_path"] = chunk_output
-                    model.infer(**call_kwargs)
-                elif version == "V2.0":
-                    infer_params = params.copy()
-                    infer_params["text"] = chunk
-                    if infer_params.get("use_emo_text", False) and not infer_params.get("emo_text"):
-                        infer_params["emo_text"] = chunk
-                    valid_keys = [
-                        "spk_audio_prompt", "text", "output_path",
-                        "emo_audio_prompt", "emo_alpha", "emo_vector",
-                        "use_emo_text", "emo_text", "use_random",
-                        "interval_silence", "verbose", "max_text_tokens_per_segment",
-                    ]
-                    call_kwargs = {k: v for k, v in infer_params.items() if k in valid_keys}
-                    extra_keys = [
-                        "top_k", "top_p", "temperature", "do_sample",
-                        "length_penalty", "repetition_penalty", "num_beams", "max_mel_tokens",
-                    ]
-                    for k in extra_keys:
-                        if k in infer_params:
-                            call_kwargs[k] = infer_params[k]
-                    call_kwargs["output_path"] = chunk_output
-                    model.infer(**call_kwargs)
-                else:
-                    raise ValueError(f"Unsupported version: {version}")
+                    if version == "V1.5":
+                        infer_params = params.copy()
+                        infer_params["text"] = chunk
+                        if "spk_audio_prompt" in infer_params:
+                            infer_params["audio_prompt"] = infer_params.pop("spk_audio_prompt")
+                        valid_keys = ["text", "audio_prompt", "output_path", "verbose", "max_text_tokens_per_segment"]
+                        call_kwargs = {k: v for k, v in infer_params.items() if k in valid_keys}
+                        extra_keys = [
+                            "top_k", "top_p", "temperature", "do_sample",
+                            "length_penalty", "repetition_penalty", "num_beams", "max_mel_tokens",
+                        ]
+                        for k in extra_keys:
+                            if k in infer_params:
+                                call_kwargs[k] = infer_params[k]
+                        call_kwargs["output_path"] = chunk_output
+                        if hasattr(model, "infer_fast"):
+                            model.infer_fast(**call_kwargs)
+                        else:
+                            model.infer(**call_kwargs)
+                    elif version == "V2.0":
+                        infer_params = params.copy()
+                        infer_params["text"] = chunk
+                        # 避免外层与 V2.0 内部双重叠加过大静音；边界停顿统一由外层 StreamingWavStitcher 精确控制
+                        infer_params["interval_silence"] = min(interval_ms, 150) if interval_ms > 0 else 0
+                        if cached_emo_vector is not None:
+                            infer_params["emo_vector"] = cached_emo_vector
+                            infer_params["use_emo_text"] = False
+                        elif infer_params.get("use_emo_text", False) and (
+                            not infer_params.get("emo_text") or infer_params.get("emo_text") == original_text
+                        ):
+                            infer_params["emo_text"] = chunk
+                        valid_keys = [
+                            "spk_audio_prompt", "text", "output_path",
+                            "emo_audio_prompt", "emo_alpha", "emo_vector",
+                            "use_emo_text", "emo_text", "use_random",
+                            "interval_silence", "verbose", "max_text_tokens_per_segment",
+                        ]
+                        call_kwargs = {k: v for k, v in infer_params.items() if k in valid_keys}
+                        extra_keys = [
+                            "top_k", "top_p", "temperature", "do_sample",
+                            "length_penalty", "repetition_penalty", "num_beams", "max_mel_tokens",
+                        ]
+                        for k in extra_keys:
+                            if k in infer_params:
+                                call_kwargs[k] = infer_params[k]
+                        call_kwargs["output_path"] = chunk_output
+                        model.infer(**call_kwargs)
+                    else:
+                        raise ValueError(f"Unsupported version: {version}")
 
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
+                    if os.path.exists(chunk_output):
+                        stitcher.append_file(chunk_output, boundary_after)
+                        try:
+                            os.remove(chunk_output)
+                        except Exception:
+                            pass
 
-                event_queue.put({
-                    "type": "progress",
-                    "task_id": task_id,
-                    "current_chunk": idx + 1,
-                    "total_chunks": len(text_chunks),
-                    "progress": min(max_chunk_pct, 5 + int((max_chunk_pct - 5) * ((idx + 1) / total_chunks))),
-                    "message": f"已完成文本分段 ({idx + 1}/{len(text_chunks)})",
-                    "loaded_version": version,
-                })
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
 
-            combined_audio = []
-            sample_rate = 22050
-            interval_ms = params.get("interval_silence", 200)
-            for fpath in temp_files:
-                if os.path.exists(fpath):
-                    audio_data, sr = sf.read(fpath)
-                    sample_rate = sr
-                    combined_audio.append(audio_data)
-                    if interval_ms > 0:
-                        silence = np.zeros(int(sr * interval_ms / 1000.0), dtype=audio_data.dtype)
-                        combined_audio.append(silence)
+                    event_queue.put({
+                        "type": "progress",
+                        "task_id": task_id,
+                        "current_chunk": idx + 1,
+                        "total_chunks": len(chunk_items),
+                        "progress": min(max_chunk_pct, 5 + int((max_chunk_pct - 5) * ((idx + 1) / total_chunks))),
+                        "message": f"已完成文本分段 ({idx + 1}/{len(chunk_items)})",
+                        "loaded_version": version,
+                    })
 
-            if interval_ms > 0 and len(combined_audio) > 1:
-                combined_audio.pop()
-
-            if not combined_audio:
-                raise RuntimeError("No audio chunks generated or read successfully.")
-
-            final_audio = np.concatenate(combined_audio)
-            sf.write(output_path, final_audio, sample_rate, subtype="PCM_16")
+            if not os.path.exists(output_path):
+                raise RuntimeError("No audio chunks generated or written successfully.")
         finally:
             for fpath in temp_files:
                 if os.path.exists(fpath):
@@ -298,9 +301,9 @@ def worker_main(cmd_queue: mp.Queue, event_queue: mp.Queue, project_root: str) -
             event_queue.put({
                 "type": "progress",
                 "task_id": task_id,
-                "current_chunk": len(text_chunks),
-                "total_chunks": len(text_chunks),
-                "progress": 82,
+                "current_chunk": len(chunk_items),
+                "total_chunks": len(chunk_items),
+                "progress": 80,
                 "message": "正在生成字幕对齐...",
                 "loaded_version": version,
                 "whisper_loaded": True,
@@ -308,11 +311,25 @@ def worker_main(cmd_queue: mp.Queue, event_queue: mp.Queue, project_root: str) -
             try:
                 from app.core.subtitle.subtitle_generator import SubtitleGenerator
 
+                def _tts_sub_progress(pct: int, msg: str) -> None:
+                    mapped = min(98, 80 + int(0.18 * pct))
+                    event_queue.put({
+                        "type": "progress",
+                        "task_id": task_id,
+                        "current_chunk": len(chunk_items),
+                        "total_chunks": len(chunk_items),
+                        "progress": mapped,
+                        "message": msg,
+                        "loaded_version": version,
+                        "whisper_loaded": True,
+                    })
+
                 sub_out = output_path.replace(".wav", ".srt")
                 SubtitleGenerator().generate(
                     audio_path=output_path,
                     original_text=original_text,
                     output_srt_path=sub_out,
+                    progress_callback=_tts_sub_progress,
                 )
                 subtitle_path = sub_out
             except Exception as sub_err:
@@ -340,10 +357,21 @@ def worker_main(cmd_queue: mp.Queue, event_queue: mp.Queue, project_root: str) -
 
         from app.core.subtitle.subtitle_generator import SubtitleGenerator
 
+        def _sub_progress(pct: int, msg: str) -> None:
+            mapped = min(94, 15 + int(0.79 * pct))
+            event_queue.put({
+                "type": "progress",
+                "task_id": task_id,
+                "progress": mapped,
+                "message": msg,
+                "whisper_loaded": True,
+            })
+
         subtitle_path = SubtitleGenerator().generate(
             audio_path=params["audio_path"],
             original_text=params["text"],
             output_srt_path=params["output_path"],
+            progress_callback=_sub_progress,
         )
 
         event_queue.put({

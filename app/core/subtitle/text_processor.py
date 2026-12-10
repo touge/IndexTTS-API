@@ -63,19 +63,45 @@ class TextProcessor:
         else:
             simplified_text = text
         
-        # Step 2: 中文数字转阿拉伯数字
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", UserWarning)
-            try:
-                normalized_text = cn2an.transform(simplified_text, "cn2an")
-            except (ValueError, KeyError):
-                # 转换失败时回退为简体文本
-                normalized_text = simplified_text
+        # Step 2: 中文数字转阿拉伯数字（保留万/亿量级单位以免展开成过长零串导致与 Whisper 输出不一致）
+        normalized_text = self._normalize_numbers(simplified_text)
         
         # Step 3: 移除非字母数字字符并转小写
         normalized_text = re.sub(r'[^\w]', '', normalized_text).lower()
         
         return normalized_text
+
+    @staticmethod
+    def _normalize_numbers(text: str) -> str:
+        """
+        将中文数字规范化为阿拉伯数字，并与 Whisper 的混合数字习惯（如 100万亿、31.4万亿）保持一致。
+        """
+        def _safe_cn2an(segment: str) -> str:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)
+                try:
+                    return cn2an.transform(segment, "cn2an")
+                except (ValueError, KeyError):
+                    return segment
+
+        def _convert_coeff(match: re.Match) -> str:
+            coeff = match.group(1)
+            # cn2an 对 "两百"、"两点五" 支持不完整，系数内部统一转为 "二"
+            if "点" in coeff or re.search(r"两[十百千]", coeff):
+                coeff = coeff.replace("两", "二")
+            return _safe_cn2an(coeff)
+
+        # 优先仅转换 "万亿/亿/万" 前的系数部分，避免 "一百万亿" 被展开成 "100000000000000"
+        text = re.sub(
+            r'([零〇一二两三四五六七八九十百千点]+)(?=(?:万亿|亿|万))',
+            _convert_coeff,
+            text,
+        )
+        # 处理剩余中文数字（如年份 "二零一九"、普通整数 "十五"、小数 "三点一四"）
+        text = _safe_cn2an(text)
+        # 兜底把夹在数字之间的中文小数点 "点" 转为 "."
+        text = re.sub(r'(?<=\d)点(?=\d)', '.', text)
+        return text
     
     @staticmethod
     def format_time(seconds: float) -> str:

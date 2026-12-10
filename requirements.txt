@@ -61,3 +61,6 @@ torchcodec
 WeTextProcessing; sys_platform == 'linux'
 opencc-python-reimplemented
 thefuzz
+
+
+faster_whisper

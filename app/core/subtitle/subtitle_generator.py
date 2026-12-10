@@ -7,7 +7,7 @@
 
 import os
 import logging
-from typing import List, Dict, Optional
+from typing import Callable, List, Dict, Optional
 import yaml
 
 from .whisper_manager import WhisperManager
@@ -73,7 +73,8 @@ class SubtitleGenerator:
         self,
         audio_path: str,
         original_text: str,
-        output_srt_path: str
+        output_srt_path: str,
+        progress_callback: Optional[Callable[[int, str], None]] = None,
     ) -> str:
         """
         生成字幕文件
@@ -116,11 +117,14 @@ class SubtitleGenerator:
             whisper_segments = self._transcribe_audio(
                 audio_path,
                 beam_size=whisper_config.get('beam_size', 5),
-                word_timestamps=whisper_config.get('word_timestamps', True)
+                word_timestamps=whisper_config.get('word_timestamps', True),
+                progress_callback=progress_callback,
             )
             logger.info(f"Transcribed audio into {len(whisper_segments)} segments")
-            
+
             # 4. 对齐文本与音频
+            if progress_callback is not None:
+                progress_callback(96, "正在对齐字幕时间轴...")
             alignment_config = subtitle_config.get('alignment', {})
             aligned_data = self._align_text_to_audio(
                 sentences,
@@ -179,14 +183,16 @@ class SubtitleGenerator:
         self,
         audio_path: str,
         beam_size: int = 5,
-        word_timestamps: bool = True
+        word_timestamps: bool = True,
+        progress_callback: Optional[Callable[[int, str], None]] = None,
     ) -> List[Dict]:
         """转录音频"""
         audio_transcriber = AudioTranscriber(self.whisper_manager)
         _, whisper_segments, _ = audio_transcriber.transcribe(
             audio_path,
             beam_size=beam_size,
-            word_timestamps=word_timestamps
+            word_timestamps=word_timestamps,
+            progress_callback=progress_callback,
         )
         
         if not whisper_segments:

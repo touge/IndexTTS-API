@@ -6,7 +6,8 @@
 """
 
 import logging
-from typing import Dict, List, Optional, Tuple
+import time
+from typing import Callable, Dict, List, Optional, Tuple
 from tqdm import tqdm
 
 logger = logging.getLogger(__name__)
@@ -32,7 +33,8 @@ class AudioTranscriber:
         self,
         audio_file: str,
         beam_size: int = 5,
-        word_timestamps: bool = True
+        word_timestamps: bool = True,
+        progress_callback: Optional[Callable[[int, str], None]] = None,
     ) -> Tuple[str, List[Dict], Optional[Dict]]:
         """
         转录音频文件
@@ -72,11 +74,14 @@ class AudioTranscriber:
             
             full_text = ""
             segments_info = []
-            
+            total_duration = float(getattr(info, "duration", 0.0) or 0.0)
+            last_report_pct = -1
+            last_report_ts = 0.0
+
             # 遍历所有转录片段
             for segment in tqdm(segments, desc="Processing transcription segments"):
                 full_text += segment.text
-                
+
                 words_info = []
                 if segment.words:
                     for word in segment.words:
@@ -85,7 +90,7 @@ class AudioTranscriber:
                             "start": word.start,
                             "end": word.end
                         })
-                
+
                 # 组装片段信息
                 segments_info.append({
                     "start": segment.start,
@@ -93,6 +98,14 @@ class AudioTranscriber:
                     "text": segment.text,
                     "words": words_info
                 })
+
+                if progress_callback is not None and total_duration > 0:
+                    now = time.monotonic()
+                    pct = min(99, max(0, int((float(segment.end) / total_duration) * 100)))
+                    if pct >= last_report_pct + 2 or (now - last_report_ts) >= 2.0:
+                        last_report_pct = pct
+                        last_report_ts = now
+                        progress_callback(pct, f"正在转录字幕音频 ({pct}%)")
             
             logger.info(f"Audio transcription complete. Transcribed {len(segments_info)} segments")
             return full_text, segments_info, info

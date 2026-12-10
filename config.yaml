@@ -18,7 +18,7 @@ api:
     # 文件保留时间（小时），超时后文件会被自动清理
     retention_hours: 8
     # 流式下载后是否删除文件（建议 true）
-    delete_after_stream: true
+    delete_after_stream: false
 
   # 文件上传限制
   upload:

@@ -107,6 +107,8 @@ class TTSRequestV1_5(BaseModel):
     # --- 生成控制参数 ---
     # 控制文本分段大小，影响显存占用和生成速度。显存较小时可调小此值。
     max_text_tokens_per_segment: int = 120 
+    interval_silence: int = Field(200, ge=0, le=5000, description="多段生成时，基准段落停顿时长 (毫秒)")
+    volume: float = Field(1.0, ge=0.0, le=5.0, description="输出音量倍率 (1.0 为原始音量，支持 0.0~5.0)")
     
     # --- 采样与解码参数 ---
     top_k: int = 30                # Top-K 采样：仅从概率最高的 K 个 token 中采样 (infer.py 默认: 30)
@@ -157,7 +159,8 @@ class TTSRequestV2_0(BaseModel):
     use_random: bool = False       # 是否使用随机情感风格 (用于探索性生成)
     
     # 6. 其他控制
-    interval_silence: int = 200    # 多段生成时，段落之间的静音时长 (毫秒)
+    interval_silence: int = Field(200, ge=0, le=5000, description="多段生成时，基准段落停顿时长 (毫秒)")
+    volume: float = Field(1.0, ge=0.0, le=5.0, description="输出音量倍率 (1.0 为原始音量，支持 0.0~5.0)")
     
     # --- 生成控制参数 (与 V1.5 类似，但默认值可能不同) ---
     max_text_tokens_per_segment: int = 120
